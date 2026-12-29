@@ -51,16 +51,18 @@ jobs:
           satria -w -j4
 
       - name: Build chess
-        working-directory: docs
         env:
           # GitHub Pages: project site dilayani di /<repo>/, user site di /.
           DOCS_BASE: ${{ endsWith(github.repository, '.github.io') && '/' || format('/{0}/', github.event.repository.name) }}
-        run: ../bin/rupa go build
+        # Dijalankan dari root repo chess, path binary rupa disesuaikan ke rupa/bin/rupa
+        run: rupa/bin/rupa go build
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs/dist
+          # ⚠️ Catatan: Jika rupa mengoutput ke folder 'dist' di root (karena build dari root),
+          # ubah path di bawah menjadi 'dist'. Biarkan 'docs/dist' jika output memang diarahkan ke sana.
+          path: dist 
 
   deploy:
     environment:
