@@ -157,7 +157,7 @@ toggleAuto() {
 toggleMusic() {
   ui.music = !ui.music
   if ui.music {
-    audioLoop("/assets/sounds/theme.mp3")
+    audioLoop("./assets/sounds/theme.mp3")
   } else {
     audioStopLoop()
   }
@@ -167,7 +167,7 @@ toggleMusic() {
 /* ==================== Suara ==================== */
 
 sound(name) {
-  audioPlay("/assets/sounds/" + name + ".wav")
+  audioPlay("./assets/sounds/" + name + ".wav")
 }
 
 capturedCount() {
@@ -334,7 +334,7 @@ startGame() {
   dom.prop("@landing", "hidden", true)
   dom.prop("@app", "hidden", false)
   sound("game-start")
-  if ui.music { audioLoop("/assets/sounds/theme.mp3") }
+  if ui.music { audioLoop("./assets/sounds/theme.mp3") }
   resetClock()
   render()
   ui.tickId = timerSet(TICK_MS, tickHandler)

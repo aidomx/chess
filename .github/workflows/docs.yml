@@ -28,41 +28,34 @@ jobs:
           path: rupa
           submodules: false
 
-      # Semua submodule rupa (bade, core, rupadocs, rupamod) publik, jadi
-      # clone anonim lewat HTTPS — tidak perlu PAT/secret.
-      - name: Fetch submodules
-        run: |
-          cd rupa
-          git config --global url."https://github.com/".insteadOf "git@github.com:"
-          git submodule sync --recursive
-          git submodule update --init --recursive --depth=1
-
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev libsqlite3-dev libpq-dev libmariadb-dev
+          sudo apt-get install -y \
+            bison flex build-essential libssl-dev libsqlite3-dev libpq-dev \
+            libmariadb-dev clang lld wasi-libc
+          major=$(clang -dumpversion | cut -d. -f1)
+          sudo apt-get install -y "libclang-rt-${major}-dev-wasm32" \
+            || sudo apt-get install -y libclang-rt-18-dev-wasm32 \
+            || sudo apt-get install -y libclang-rt-19-dev-wasm32
 
       - name: Install satria
         run: curl -fsSL https://raw.githubusercontent.com/aidomx/satria/main/install.sh | sh
 
       - name: Build rupa
-        run: |
-          cd rupa
-          satria -w -j4
+        working-directory: rupa
+        run: satria -w -j4
 
       - name: Build chess
         env:
-          # GitHub Pages: project site dilayani di /<repo>/, user site di /.
+          # GitHub Pages project sites live under /<repo>/; user sites use /.
           DOCS_BASE: ${{ endsWith(github.repository, '.github.io') && '/' || format('/{0}/', github.event.repository.name) }}
-        # Dijalankan dari root repo chess, path binary rupa disesuaikan ke rupa/bin/rupa
         run: rupa/bin/rupa go build
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          # ⚠️ Catatan: Jika rupa mengoutput ke folder 'dist' di root (karena build dari root),
-          # ubah path di bawah menjadi 'dist'. Biarkan 'docs/dist' jika output memang diarahkan ke sana.
-          path: dist 
+          path: dist
 
   deploy:
     environment:
