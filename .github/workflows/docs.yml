@@ -46,7 +46,9 @@ jobs:
         run: curl -fsSL https://raw.githubusercontent.com/aidomx/satria/main/install.sh | sh
 
       - name: Build rupa
-        run: satria -w -j4
+        run: |
+          cd rupa
+          satria -w -j4
 
       - name: Build chess
         working-directory: docs
