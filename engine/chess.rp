@@ -1,0 +1,506 @@
+/*
+ * chess.rp — state permainan dan aturan langkah catur.
+ *
+ * State adalah object biasa:
+ *   board[0..63]  index 0 = a1, 7 = h1, 56 = a8, 63 = h8
+ *   bidak         "wK"/"wQ"/... dan "bK"/"bQ"/...
+ *   turn          "w" | "b"
+ *
+ * Semua fungsi menerima object game dan mengubah field-nya di tempat,
+ * sehingga app/main.rp cukup memanggilnya lalu merender ulang papan.
+ * Helper bidak ada di piece.rp; koordinat, serangan, dan generator
+ * langkah ada di board.rp.
+ */
+
+import getCountdown from rupa.moment
+import pieceColor, pieceKind, colorName, opposite, pieceGlyph, pieceValue from ./piece
+import startBoard, squareFile, squareRank, squareName, cloneList, listHas, inCheck, findKing, hasAnyLegalMove, insufficientMaterial, generateLegalMoves, cellClass from ./board
+
+pub newGame() {
+  return {
+    board: startBoard(),
+    turn: "w",
+    selected: -1,
+    legal: [],
+    lastFrom: -1,
+    lastTo: -1,
+    castling: { wk: true, wq: true, bk: true, bq: true },
+    ep: -1,
+    halfmove: 0,
+    fullmove: 1,
+    capturedByWhite: [],
+    capturedByBlack: [],
+    moves: [],
+    undo: [],
+    flipped: false,
+    promotion: null,
+    checkSquare: -1,
+    status: "playing",
+    statusTitle: "Giliran Putih",
+    statusText: "Pilih bidak putih untuk memulai.",
+    notice: ""
+  }
+}
+
+/* ==================== Status permainan ==================== */
+
+pub isGameOver(g) {
+  return g.status == "checkmate" || g.status == "stalemate" ||
+    g.status == "draw" || g.status == "timeout" || g.status == "gameover"
+}
+
+/* Akhiri permainan karena sisi loser kehabisan waktu. */
+pub flagTimeout(g, loser) {
+  g.status = "timeout"
+  g.statusTitle = "Waktu habis"
+  g.statusText = colorName(opposite(loser)) + " menang — " +
+    colorName(loser) + " kehabisan waktu."
+  g.checkSquare = -1
+  g.selected = -1
+  g.legal = []
+  g.promotion = null
+}
+
+pub refreshStatus(g) {
+  turn = g.turn
+
+  /* Penjaga defensif: permainan tidak boleh berlanjut tanpa raja. */
+  whiteKing = findKing(g.board, "w")
+  blackKing = findKing(g.board, "b")
+  if whiteKing < 0 || blackKing < 0 {
+    missing = whiteKing < 0 ? "w" : "b"
+    winner = opposite(missing)
+    g.status = "gameover"
+    g.statusTitle = "Permainan selesai"
+    g.statusText = "Raja " + colorName(missing) + " sudah hilang — " +
+      colorName(winner) + " menang."
+    g.checkSquare = -1
+    g.selected = -1
+    g.legal = []
+    g.promotion = null
+    return
+  }
+
+  check = inCheck(g, turn)
+  checkSq = check ? findKing(g.board, turn) : -1
+  g.checkSquare = checkSq
+
+  hasMoves = hasAnyLegalMove(g, turn)
+  if !hasMoves {
+    if check {
+      winner = opposite(turn)
+      g.status = "checkmate"
+      g.statusTitle = "Skakmat"
+      g.statusText = "Skakmat — " + colorName(winner) + " menang."
+    } else {
+      g.status = "stalemate"
+      g.statusTitle = "Seri"
+      g.statusText = "Pat (stalemate) — tidak ada langkah sah."
+      g.checkSquare = -1
+    }
+    return
+  }
+
+  if g.halfmove >= 100 {
+    g.status = "draw"
+    g.statusTitle = "Seri"
+    g.statusText = "Aturan 50 langkah — permainan berakhir seri."
+    g.checkSquare = -1
+    return
+  }
+
+  if insufficientMaterial(g) {
+    g.status = "draw"
+    g.statusTitle = "Seri"
+    g.statusText = "Material tidak cukup untuk skakmat — seri."
+    g.checkSquare = -1
+    return
+  }
+
+  if check {
+    g.status = "check"
+    g.statusTitle = "Giliran " + colorName(turn)
+    g.statusText = "Skak! Selamatkan raja " + colorName(turn).lower() + "."
+  } else {
+    g.status = "playing"
+    g.statusTitle = "Giliran " + colorName(turn)
+    g.statusText = "Pilih bidak lalu kotak tujuan."
+  }
+}
+
+/* ==================== Snapshot & langkah ==================== */
+
+makeSnapshot(g) {
+  cas = g.castling
+  return {
+    board: cloneList(g.board),
+    turn: g.turn,
+    castling: { wk: cas.wk, wq: cas.wq, bk: cas.bk, bq: cas.bq },
+    ep: g.ep,
+    halfmove: g.halfmove,
+    fullmove: g.fullmove,
+    lastFrom: g.lastFrom,
+    lastTo: g.lastTo,
+    capturedByWhite: cloneList(g.capturedByWhite),
+    capturedByBlack: cloneList(g.capturedByBlack),
+    moves: cloneList(g.moves)
+  }
+}
+
+restoreSnapshot(g, snap) {
+  cas = snap.castling
+  g.board = cloneList(snap.board)
+  g.turn = snap.turn
+  g.castling = { wk: cas.wk, wq: cas.wq, bk: cas.bk, bq: cas.bq }
+  g.ep = snap.ep
+  g.halfmove = snap.halfmove
+  g.fullmove = snap.fullmove
+  g.lastFrom = snap.lastFrom
+  g.lastTo = snap.lastTo
+  g.capturedByWhite = cloneList(snap.capturedByWhite)
+  g.capturedByBlack = cloneList(snap.capturedByBlack)
+  g.moves = cloneList(snap.moves)
+}
+
+pub applyMove(g, from, to, promotion) {
+  if from < 0 || from >= 64 || to < 0 || to >= 64: return
+  board = cloneList(g.board)
+  piece = board[from]
+  if piece == "" || pieceColor(piece) != g.turn: return
+  if !listHas(generateLegalMoves(g, from), to): return
+  color = pieceColor(piece)
+  kind = pieceKind(piece)
+  enemy = opposite(color)
+  target = board[to]
+  /* Raja tidak sah menjadi target tangkapan; langkah seperti itu ditolak. */
+  if target != "" && pieceKind(target) == "K": return
+  fFrom = squareFile(from)
+  rFrom = squareRank(from)
+  fTo = squareFile(to)
+  rTo = squareRank(to)
+
+  undos = g.undo
+  undos.push(makeSnapshot(g))
+  g.undo = undos
+
+  g.selected = -1
+  g.legal = []
+  g.promotion = null
+  g.notice = ""
+
+  isEp = false
+  if kind == "P" && target == "" && to == g.ep {
+    if fTo != fFrom {
+      isEp = true
+    }
+  }
+  isCastle = kind == "K" && (fTo - fFrom == 2 || fFrom - fTo == 2)
+  captureFlag = target != "" || isEp
+
+  capturedW = g.capturedByWhite
+  capturedB = g.capturedByBlack
+
+  /* Hak rokade hilang saat raja/rook bergerak atau rook sudut tertangkap. */
+  cas = {
+    wk: g.castling.wk,
+    wq: g.castling.wq,
+    bk: g.castling.bk,
+    bq: g.castling.bq
+  }
+
+  case piece {
+    "wK": {
+      cas.wk = false
+      cas.wq = false
+    }
+    "bK": {
+      cas.bk = false
+      cas.bq = false
+    }
+  }
+
+  /* Rook sudut bergerak atau tertangkap → hak rokade sisi itu hilang. */
+  if from == 0 || to == 0 { cas.wq = false }
+  if from == 7 || to == 7 { cas.wk = false }
+  if from == 56 || to == 56 { cas.bq = false }
+  if from == 63 || to == 63 { cas.bk = false }
+
+  board[from] = ""
+  if target != "" {
+    pieceColor(target) == "b" ? capturedW.push(pieceKind(target)) : capturedB.push(pieceKind(target))
+  }
+  if isEp {
+    cap = to - 8
+    if color == "b": cap = to + 8
+    board[cap] = ""
+    color == "w" ? capturedW.push("P") : capturedB.push("P")
+  }
+
+  isPromotion = false
+  if kind == "P" {
+    isPromotion = color == "w" && rTo == 7 ? true : color == "b" && rTo == 0 ? true : isPromotion
+  }
+
+  placed = piece
+  promoChosen = ""
+  if isPromotion {
+    promoChosen = promotion
+    if promoChosen == null || promoChosen == "": promoChosen = "Q"
+    placed = color + promoChosen
+  }
+  board[to] = placed
+
+  if isCastle {
+    rankBase = rFrom * 8
+    if fTo == 6 {
+      board[rankBase + 7] = ""
+      board[rankBase + 5] = color + "R"
+    } else {
+      board[rankBase + 0] = ""
+      board[rankBase + 3] = color + "R"
+    }
+  }
+
+  g.board = board
+  g.castling = cas
+  g.capturedByWhite = capturedW
+  g.capturedByBlack = capturedB
+
+  /* En passant target untuk langkah pion dua kotak berikutnya. */
+  g.ep = -1
+  if kind == "P" {
+    diff = rTo - rFrom
+    if diff == 2 || diff == -2 {
+      g.ep = (from + to) / 2
+    }
+  }
+
+  g.halfmove = kind == "P" || captureFlag ? 0 : g.halfmove + 1
+  if color == "b" { g.fullmove = g.fullmove + 1 }
+  g.lastFrom = from
+  g.lastTo = to
+  g.turn = enemy
+
+  notation = ""
+  if isCastle {
+    notation = fTo == 6 ? "O-O" : "O-O-O"
+  } else {
+    sep = captureFlag ? "x": "-"
+    notation = squareName(from) + sep + squareName(to)
+    if isPromotion { notation = notation + "=" + promoChosen }
+  }
+
+  refreshStatus(g)
+
+  suffix = ""
+  case g.status {
+    "checkmate": suffix = "#"
+    "check": suffix = "+"
+  }
+
+  if suffix != "" { notation = notation + suffix }
+
+  moveList = g.moves
+  moveList.push(notation)
+  g.moves = moveList
+}
+
+/* ==================== Aksi pemain ==================== */
+
+pub selectSquare(g, idx) {
+  if idx < 0 || idx >= 64: return
+  if isGameOver(g): return
+  if g.promotion != null: return
+
+  if g.selected == idx {
+    g.selected = -1
+    g.legal = []
+    return
+  }
+
+  board = g.board
+  if g.selected >= 0 && listHas(g.legal, idx) {
+    from = g.selected
+    piece = board[from]
+    kind = pieceKind(piece)
+    color = pieceColor(piece)
+    rankTo = squareRank(idx)
+    promo = false
+    if kind == "P" {
+      if color == "w" && rankTo == 7 { promo = true }
+      if color == "b" && rankTo == 0 { promo = true }
+    }
+    if promo {
+      g.promotion = { from: from, to: idx }
+      g.selected = -1
+      g.legal = []
+      g.notice = ""
+      return
+    }
+    applyMove(g, from, idx, "")
+    return
+  }
+
+  piece = board[idx]
+  if piece != "" && pieceColor(piece) == g.turn {
+    g.selected = idx
+    g.legal = generateLegalMoves(g, idx)
+    g.notice = ""
+    return
+  }
+
+  g.selected = -1
+  g.legal = []
+}
+
+pub finishPromotion(g, piece) {
+  if g.promotion == null: return
+  p = g.promotion
+  if piece != "Q" && piece != "R" && piece != "B" && piece != "N" {
+    piece = "Q"
+  }
+  g.promotion = null
+  applyMove(g, p.from, p.to, piece)
+}
+
+pub cancelPromotion(g) {
+  if g.promotion == null: return
+  g.promotion = null
+  g.selected = -1
+  g.legal = []
+  g.notice = "Promosi dibatalkan."
+}
+
+pub undoMove(g) {
+  if len(g.undo) == 0: return
+  undos = g.undo
+  snap = undos.pop()
+  g.undo = undos
+  restoreSnapshot(g, snap)
+  g.selected = -1
+  g.legal = []
+  g.promotion = null
+  g.notice = ""
+  refreshStatus(g)
+}
+
+pub flipBoard(g) {
+  g.flipped = !g.flipped
+}
+
+/* Langkah komputer: pilih langkah sah dengan tangkapan bernilai tertinggi
+ * (promosi dihitung bonus). Promosi selalu menjadi ratu. */
+pub computerMove(g) {
+  if isGameOver(g): return false
+  if g.promotion != null: return false
+  color = g.turn
+  bestFrom = -1
+  bestTo = -1
+  bestScore = -1
+  for 64 {
+    piece = g.board[i]
+    if piece != "" && pieceColor(piece) == color {
+      moves = generateLegalMoves(g, i)
+      for j < len(moves) {
+        to = moves[j]
+        score = pieceValue(g.board[to])
+        if pieceKind(piece) == "P" {
+          rankTo = squareRank(to)
+          if color == "w" && rankTo == 7 { score += 5 }
+          if color == "b" && rankTo == 0 { score += 5 }
+        }
+        if score > bestScore {
+          bestScore = score
+          bestFrom = i
+          bestTo = to
+        }
+      }
+    }
+  }
+  if bestFrom < 0: return false
+  applyMove(g, bestFrom, bestTo, "Q")
+  return true
+}
+
+/* ==================== Data tampilan (UI) ==================== */
+
+/* Teks hitung mundur "MM:SS" sampai deadline (epoch milidetik), memakai
+ * rupa.moment.getCountdown. Nilai <= 0 menjadi "00:00". */
+pub clockText(deadline) {
+  /* +999 ms: sisa 4:59.999 tetap tampil 05:00 (pembulatan ke atas). */
+  cd = getCountdown({ datetime: deadline + 999, language: "id-ID" })
+  if isNull(cd): return "00:00"
+  if cd.distance <= 0: return "00:00"
+  totalMin = cd.minute + cd.hour * 60 + cd.day * 1440
+  sec = cd.second
+  if sec < 0 { sec = 0 }
+  secText = toString(sec)
+  if sec < 10 { secText = "0" + secText }
+  minText = toString(totalMin)
+  if totalMin < 10 { minText = "0" + minText }
+  return minText + ":" + secText
+}
+
+/* Gabungkan glyph bidak yang tertangkap (list berisi jenis, mis. "P"). */
+pub capturedText(kinds, color) {
+  out = ""
+  for i < len(kinds) {
+    out = out + pieceGlyph(color + kinds[i])
+  }
+  return out
+}
+
+/* Daftar notasi langkah berpasangan: "1. e2-e4", lalu balasan hitam. */
+pub moveLines(g) {
+  out = []
+  moves = g.moves
+  for i < len(moves) {
+    line = moves[i]
+    if i % 2 == 0 {
+      num = (i - (i % 2)) / 2 + 1
+      line = toString(num) + ". " + line
+    }
+    out[len(out)] = line
+  }
+  return out
+}
+
+/* 64 kotak untuk dirender. Urutan tampilan: putih di bawah kecuali flipped. */
+pub boardCells(g, flipped) {
+  out = []
+  for p = 0; p < 64 {
+    idx = 63 - p
+    if flipped { idx = p }
+    out[len(out)] = {
+      n: idx,
+      glyph: pieceGlyph(g.board[idx]),
+      cls: cellClass(g, idx)
+    }
+  }
+  return out
+}
+
+/* Mulai ulang permainan di objek yang sama (client memakai satu objek game). */
+pub reset(g) {
+  fresh = newGame()
+  g.board = fresh.board
+  g.turn = fresh.turn
+  g.selected = fresh.selected
+  g.legal = fresh.legal
+  g.lastFrom = fresh.lastFrom
+  g.lastTo = fresh.lastTo
+  g.castling = fresh.castling
+  g.ep = fresh.ep
+  g.halfmove = fresh.halfmove
+  g.fullmove = fresh.fullmove
+  g.capturedByWhite = fresh.capturedByWhite
+  g.capturedByBlack = fresh.capturedByBlack
+  g.moves = fresh.moves
+  g.undo = fresh.undo
+  g.promotion = fresh.promotion
+  g.checkSquare = fresh.checkSquare
+  g.status = fresh.status
+  g.statusTitle = fresh.statusTitle
+  g.statusText = fresh.statusText
+  g.notice = fresh.notice
+}
